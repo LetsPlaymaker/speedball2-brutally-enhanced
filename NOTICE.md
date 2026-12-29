@@ -4,7 +4,11 @@
 > Speedball is a trademark of its owner. Requires your own copy of the game.**
 
 **Speedball 2 – Brutally Enhanced** is free software under the MIT licence (`LICENSE`). It comes
-with no warranty. The licence covers this project's own code and documentation only, not the game.
+with no warranty.
+
+The licence covers this project's own code and documentation only. It grants no rights to
+Speedball 2 or any other game: the game's code, graphics, sound, music and text are not part of
+this project and remain the property of their owners.
 
 ## Who made what
 
