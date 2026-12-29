@@ -1,0 +1,221 @@
+#include "recomp.h"
+
+#include "core/gamedata.h"
+#include "m68k/decode.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+using namespace m68k;
+
+namespace sb2 {
+namespace {
+
+struct Range { uint32_t lo, hi; bool contains(uint32_t a) const { return a >= lo && a < hi; } };
+
+// Regions that hold code in the game image (from the RE memory map).
+const Range kCodeRanges[] = {
+    {0x007f94, 0x016862}, // main engine, sprites, sound, hardware, disk routines
+    {0x04963a, 0x049bce}, // intro sequence code (overwritten by overlay #0 later)
+};
+// Copy-protection code (encrypted / trace decoder), never run after our patches.
+const Range kExcluded[] = {
+    {0x015070, 0x0159c0},
+    {0x01bb00, 0x01bc3e},
+};
+
+bool in_code(uint32_t a) {
+    for (auto& r : kCodeRanges) if (r.contains(a)) return true;
+    return false;
+}
+bool excluded(uint32_t a) {
+    for (auto& r : kExcluded) if (r.contains(a)) return true;
+    return false;
+}
+
+uint16_t fetch(void* ctx, uint32_t a) {
+    const auto& mem = *static_cast<const std::vector<uint8_t>*>(ctx);
+    a &= 0x7ffff;
+    if (a + 1 >= mem.size()) return 0x4afc;
+    return uint16_t(mem[a] << 8 | mem[a + 1]);
+}
+
+struct Block {
+    uint32_t start = 0, end = 0;
+    std::vector<Insn> insns;
+};
+
+std::string ea_init(const Ea& e) {
+    char b[96];
+    std::snprintf(b, sizeof b, "{%u,%u,%u,%u,%d,0x%xu}", e.mode, e.reg, e.xreg, e.xlong, e.disp, e.val);
+    return b;
+}
+
+std::string insn_init(const Insn& i) {
+    char b[160];
+    std::snprintf(b, sizeof b, "{%u,%u,%u,%u,%u,0x%x,%u,0x%04x,", i.op, i.sz, i.cc, i.r1, i.r2, i.imm, i.cyc, i.opcode);
+    std::string s = b;
+    s += ea_init(i.s) + "," + ea_init(i.d);
+    std::snprintf(b, sizeof b, ",0x%x,0x%x,0x%x}", i.pc, i.next, i.target);
+    return s + b;
+}
+
+void write_file(const fs::path& p, const std::string& text) {
+    std::ofstream o(p, std::ios::binary);
+    o << text;
+    if (!o) throw std::runtime_error("cannot write " + p.u8string());
+}
+
+} // namespace
+
+std::vector<uint32_t> read_roots(const fs::path& path) {
+    std::vector<uint32_t> out;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        auto h = line.find('#');
+        if (h != std::string::npos) line.resize(h);
+        std::istringstream ss(line);
+        std::string tok;
+        if (ss >> tok) out.push_back(uint32_t(std::stoul(tok, nullptr, 16)));
+    }
+    return out;
+}
+
+RecompStats recompile(const std::vector<uint8_t>& mem, const std::vector<uint32_t>& extra_roots, const fs::path& out,
+                      uint32_t source_crc) {
+    if (mem.size() != kChipRamSize) throw std::runtime_error("bad memory image size");
+    RecompStats st;
+
+    std::map<uint32_t, Block> blocks;
+    std::set<uint32_t> queued;
+    std::vector<uint32_t> work;
+    auto push = [&](uint32_t a, bool from_pointer) {
+        a &= 0xffffff;
+        if ((a & 1) || a >= kChipRamSize || excluded(a)) return;
+        if (from_pointer && !in_code(a)) return;
+        if (queued.insert(a).second) work.push_back(a);
+    };
+    push(kEntryPoint, false);
+    for (uint32_t r : extra_roots) push(r, false);
+
+    void* ctx = const_cast<std::vector<uint8_t>*>(&mem);
+    while (!work.empty()) {
+        uint32_t start = work.back();
+        work.pop_back();
+        Block b;
+        b.start = start;
+        uint32_t pc = start;
+        for (int n = 0; n < 256; ++n) {
+            Insn i = decode(pc, fetch, ctx);
+            b.insns.push_back(i);
+            pc = i.next;
+            // Code pointers loaded as addresses (lea/pea/move #imm) seed more code.
+            for (const Ea* e : {&i.s, &i.d}) {
+                if ((e->mode == EA_ABS && (i.op == OP_LEA || i.op == OP_PEA)) ||
+                    (e->mode == EA_IMM && i.sz == 4 && (i.op == OP_MOVE || i.op == OP_MOVEA))) {
+                    size_t before = queued.size();
+                    push(e->val, true);
+                    st.pointer_roots += queued.size() - before;
+                }
+            }
+            if (ends_block(i)) {
+                if (has_static_target(i)) push(i.target, false);
+                if (falls_through(i)) push(i.next, false);
+                break;
+            }
+            if (i.op == OP_ILLEGAL) break;
+            if (pc >= kChipRamSize || excluded(pc)) break;
+        }
+        b.end = pc;
+        blocks[start] = std::move(b);
+    }
+
+    // ---- Emit -------------------------------------------------------------------
+    fs::create_directories(out);
+    for (auto& e : fs::directory_iterator(out))
+        if (e.path().extension() == ".cpp") fs::remove(e.path());
+
+    constexpr size_t kPerFile = 1200;
+    std::vector<const Block*> list;
+    for (auto& kv : blocks) list.push_back(&kv.second);
+
+    const size_t files = (list.size() + kPerFile - 1) / kPerFile;
+    for (size_t f = 0; f < files; ++f) {
+        std::ostringstream o;
+        o << "// Generated by sb2recomp from the player's disk image. Do not edit.\n"
+             "#include \"m68k/ops.h\"\n#include \"runtime/blocks.h\"\n\nusing namespace m68k;\n\nnamespace gen {\n\n";
+        for (size_t k = f * kPerFile; k < std::min(list.size(), (f + 1) * kPerFile); ++k) {
+            const Block& b = *list[k];
+            char name[32];
+            std::snprintf(name, sizeof name, "b_%06x", b.start);
+            unsigned cyc = 0;
+            for (auto& i : b.insns) cyc += i.cyc;
+            o << "void " << name << "(Cpu& c) {\n";
+            o << "    c.cycles += " << cyc << ";\n";
+            for (const Insn& i : b.insns) {
+                char hdr[48];
+                std::snprintf(hdr, sizeof hdr, "    // %06x  ", i.pc);
+                o << hdr << disasm(i) << "\n";
+                o << "    { static constexpr Insn I = " << insn_init(i) << "; " << op_name(i.op) << "<" << int(i.sz)
+                  << ">(c, I); }\n";
+                ++st.insns;
+            }
+            if (!ends_block(b.insns.back())) {
+                char t[48];
+                std::snprintf(t, sizeof t, "    c.pc = 0x%x;\n", b.end);
+                o << t;
+            }
+            o << "}\n\n";
+        }
+        o << "} // namespace gen\n";
+        fs::path p = out / ("blocks_" + std::to_string(f) + ".cpp");
+        write_file(p, o.str());
+        st.sources.push_back(p);
+    }
+
+    // Table with code bytes for validation.
+    std::ostringstream t;
+    t << "// Generated by sb2recomp. Do not edit.\n#include \"runtime/blocks.h\"\n\nnamespace gen {\n";
+    for (auto* b : list) {
+        char name[32];
+        std::snprintf(name, sizeof name, "b_%06x", b->start);
+        t << "void " << name << "(m68k::Cpu&);\n";
+    }
+    t << "\nstatic const uint8_t kBytes[] = {\n";
+    std::vector<size_t> offs;
+    size_t off = 0;
+    for (auto* b : list) {
+        offs.push_back(off);
+        for (uint32_t a = b->start; a < b->end; ++a) {
+            t << unsigned(mem[a]) << ',';
+            if (((a - b->start) & 31) == 31) t << "\n";
+        }
+        t << "\n";
+        off += b->end - b->start;
+    }
+    t << "0};\n\nconst BlockInfo kBlockTable[] = {\n";
+    for (size_t k = 0; k < list.size(); ++k) {
+        char line[96];
+        std::snprintf(line, sizeof line, "    {0x%06x, %u, b_%06x, kBytes + %zu},\n", list[k]->start,
+                      list[k]->end - list[k]->start, list[k]->start, offs[k]);
+        t << line;
+    }
+    char crc[64];
+    std::snprintf(crc, sizeof crc, "0x%08xu", source_crc);
+    t << "};\nconst size_t kBlockCount = " << list.size() << ";\nconst uint32_t kSourceCrc = " << crc
+      << ";\n\n} // namespace gen\n";
+    fs::path tp = out / "block_table.cpp";
+    write_file(tp, t.str());
+    st.sources.push_back(tp);
+    st.blocks = list.size();
+    return st;
+}
+
+} // namespace sb2

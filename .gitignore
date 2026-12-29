@@ -1,0 +1,14 @@
+# Never commit game content: disks and everything derived from them.
+*.zip
+*.adf
+gamedata/
+# Third-party reverse-engineering reference (no licence; local use only)
+reference/
+build/
+# Downloaded SDL3 development package
+third_party/
+# Release work folder, packages, logs and crash reports
+release/
+dist/
+*.log
+*.dmp

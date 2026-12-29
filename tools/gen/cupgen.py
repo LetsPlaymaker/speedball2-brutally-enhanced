@@ -1,0 +1,102 @@
+# Generates the career-cup 68000 routine (placed at BASE) as a C++ byte array.
+# The round loop is relocated from game_cup (0x9cb6..0x9dae) of the reference image.
+import sys, struct
+mem = open(sys.argv[1], 'rb').read()
+BASE = 0x5ec00
+
+def w(x): return struct.pack('>H', x & 0xffff)
+def l(x): return struct.pack('>I', x & 0xffffffff)
+
+# Instruction starts of the original loop (from the RE listing).
+starts = [0x9cb6,0x9cbc,0x9cc0,0x9cc6,0x9cca,0x9cce,0x9cd2,0x9cd6,0x9cda,0x9cde,0x9ce2,0x9ce6,0x9cea,0x9cee,
+          0x9cf2,0x9cf8,0x9cfc,0x9d00,0x9d04,0x9d0a,0x9d0e,0x9d10,0x9d14,0x9d18,0x9d1e,0x9d22,0x9d28,0x9d2c,
+          0x9d30,0x9d34,0x9d38,0x9d3a,0x9d3e,0x9d40,0x9d42,0x9d46,0x9d4a,0x9d50,0x9d54,0x9d5c,0x9d60,0x9d64,
+          0x9d68,0x9d6c,0x9d6e,0x9d72,0x9d74,0x9d76,0x9d7a,0x9d7e,0x9d82,0x9d86,0x9d8a,0x9d8c,0x9d90,0x9d96,
+          0x9d9a,0x9d9e,0x9da2,0x9da6,0x9daa,0x9dae]
+DROP = {0x9d90, 0x9d96, 0x9d9a}  # cmpi round,1 / bls / lsl cash_p1: no cash doubling in the career
+LOOP_END = 0x9dae               # -> our exit
+
+# Items: ('raw', bytes) | ('jsr', target) | ('bcc', cond_opcode_hi, target_label) | ('label', name)
+items = []
+def raw(b): items.append(('raw', b))
+def label(n): items.append(('label', n))
+
+# --- prologue ---
+raw(w(0x11fc) + w(0x0002) + w(0x00ef))            # move.b #2,(match_kind).w
+raw(w(0x41f8) + w(0x388a))                         # lea (division_1).w,A0
+raw(w(0x43f8) + w(0x383a))                         # lea (cup_teams).w,A1
+raw(w(0x700f))                                     # moveq #15,D0
+label('copy'); raw(w(0x22d8))                      # move.l (A0)+,(A1)+
+items.append(('dbf', 'copy'))                      # dbf D0,copy
+raw(w(0x47f8) + w(0x383a))                         # lea (cup_teams).w,A3
+items.append(('jsr', 0x9b10))                      # shuffle_league
+raw(w(0x47eb) + w(0x0020))                         # lea (0x20,A3),A3
+items.append(('jsr', 0x9b10))                      # shuffle_league
+# Brutal Deluxe to cup_teams[0] (the loop checks our_team == BD for elimination).
+raw(w(0x41f8) + w(0x383a))                         # lea (cup_teams).w,A0
+raw(w(0x700f))                                     # moveq #15,D0
+label('find'); raw(w(0x0c90) + l(0x7b50))          # cmpi.l #team_brutal_deluxe,(A0)
+items.append(('bcc', 0x67, 'found'))               # beq.w found
+raw(w(0x5888))                                     # addq.l #4,A0
+items.append(('dbf', 'find'))
+items.append(('bcc', 0x60, 'placed'))              # bra.w placed
+label('found'); raw(w(0x20b8) + w(0x383a))         # move.l (cup_teams).w,(A0)
+raw(w(0x21fc) + l(0x7b50) + w(0x383a))             # move.l #team_brutal_deluxe,(cup_teams).w
+label('placed')
+items.append(('jsr', 0xcb70))                      # clear_match_stats (cup results start at 0)
+raw(w(0x42b8) + w(0x52a8))                         # clr.l (cup_score_1).w
+raw(w(0x4278) + w(0x387a))                         # clr.w (round_number).w
+raw(w(0x31fc) + w(0x0008) + w(0x387c))             # move.w #8,(num_matches).w
+
+# --- relocated round loop ---
+for i, a in enumerate(starts[:-1]):
+    n = starts[i + 1] - a
+    b = mem[a:a + n]
+    label('o%x' % a)
+    if a in DROP:
+        continue
+    op = struct.unpack('>H', b[:2])[0]
+    if op == 0x6100:                                   # bsr.w
+        items.append(('jsr', a + 2 + struct.unpack('>h', b[2:4])[0]))
+    elif (op & 0xf000) == 0x6000 and (op & 0xff) == 0:  # Bcc.w / bra.w
+        t = a + 2 + struct.unpack('>h', b[2:4])[0]
+        items.append(('bcc', op >> 8, 'exit' if t == LOOP_END else 'o%x' % t))
+    elif (op & 0xf000) == 0x6000:                      # Bcc.b
+        t = a + 2 + struct.unpack('>b', b[1:2])[0]
+        items.append(('bcc', op >> 8, 'exit' if t == LOOP_END else 'o%x' % t))
+    else:
+        raw(b)
+
+# --- exit ---
+label('exit')
+raw(w(0x11fc) + w(0x0001) + w(0x00ef))             # move.b #1,(match_kind).w (league)
+raw(w(0x0838) + w(0x0006) + w(0x0172))             # btst #6,(misc_flags).w (quit?)
+items.append(('bcc', 0x67, 'ret'))                 # beq.w ret
+raw(w(0x588f))                                     # addq.l #4,SP: drop our return address
+raw(w(0x4ef9) + l(0x9464))                         # jmp game_league's rts
+label('ret'); raw(w(0x4e75))                       # rts
+
+def size(it):
+    k = it[0]
+    return {'raw': lambda: len(it[1]), 'jsr': lambda: 6, 'bcc': lambda: 4, 'dbf': lambda: 4, 'label': lambda: 0}[k]()
+
+labels, pc = {}, BASE
+for it in items:
+    if it[0] == 'label': labels[it[1]] = pc
+    pc += size(it)
+out, pc = b'', BASE
+for it in items:
+    k = it[0]
+    if k == 'raw': out += it[1]
+    elif k == 'jsr': out += w(0x4eb9) + l(it[1])
+    elif k == 'bcc':
+        d = labels[it[2]] - (pc + 2)
+        assert -32768 <= d < 32768
+        out += w(it[1] << 8) + w(d)
+    elif k == 'dbf':
+        out += w(0x51c8) + w(labels[it[1]] - (pc + 2))
+    pc += size(it)
+assert len(out) == pc - BASE
+print('// %d bytes at 0x%x, generated by cupgen.py from game_cup 0x9cb6..0x9dae' % (len(out), BASE))
+for i in range(0, len(out), 16):
+    print('    ' + ', '.join('0x%02x' % c for c in out[i:i + 16]) + ',')
