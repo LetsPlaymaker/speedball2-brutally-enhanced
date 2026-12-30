@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 – hotfix
+
+- Keyboard: a match no longer pauses on every key. The keys that stand in for the joystick
+  (default: arrow keys, Space and Right Ctrl for player 1; W A S D and Left Shift for player 2)
+  toggled the pause on every press, and a stray Shift or Ctrl paused the game in the middle of a
+  move. Now only P pauses (gamepad: Start); Esc then ends the match. Both modes.
+- The launcher shows the full version, e.g. "v1.0.1".
+
 ## 1.0 – first release
 
 - The Amiga original of *Speedball 2: Brutal Deluxe*, statically recompiled to native code, built

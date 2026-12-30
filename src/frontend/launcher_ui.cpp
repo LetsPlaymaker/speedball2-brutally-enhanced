@@ -801,7 +801,7 @@ LauncherOutcome run_launcher(SDL_Window* win, SDL_Renderer* ren, const BuildPath
         }
         text(ren, 24, 18, "SPEEDBALL 2", 4, 235, 240, 255);
         text(ren, 26, 56, "BRUTALLY ENHANCED  -  AMIGA RECOMP", 2, 150, 190, 255);
-        text(ren, float(kW - 24 - 8 * 4), 42, "v" SB2_VERSION_SHORT, 1, 150, 190, 255);
+        text(ren, float(kW - 24 - 8 * int(sizeof("v" SB2_VERSION_SHORT) - 1)), 42, "v" SB2_VERSION_SHORT, 1, 150, 190, 255);
         {
             // Language: two pixel flags, the chosen one lit and framed (key L switches).
             const bool de = std::string(tr("en", "de")) == "de";

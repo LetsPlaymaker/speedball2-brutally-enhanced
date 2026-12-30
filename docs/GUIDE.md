@@ -123,7 +123,7 @@ loaded in the league/cup menu (LOAD GAME); the "save disk" is a file in the data
 | Move | arrow keys / gamepad 1 | W A S D / gamepad 2 |
 | Fire | Space, right Ctrl / A, B | left Shift / A, B |
 
-In a match as on the Amiga: any key (gamepad: Start) pauses the game, then Esc (gamepad: Back)
+In a match, P (gamepad: Start) pauses the game, then Esc (gamepad: Back)
 quits it.
 
 | Key | Action |

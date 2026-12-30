@@ -140,7 +140,7 @@ liegt als Datei im Datenordner.
 | Bewegen | Pfeiltasten / Gamepad 1 | W A S D / Gamepad 2 |
 | Feuer | Leertaste, rechte Strg / A, B | linke Umschalttaste / A, B |
 
-Im Match wie am Amiga: Jede Taste (Gamepad: Start) hält das Spiel an, danach
+Im Match hält P (Gamepad: Start) das Spiel an, danach
 bricht Esc (Gamepad: Back) es ab.
 
 | Taste | Funktion |

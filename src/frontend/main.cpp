@@ -1259,6 +1259,7 @@ int main(int argc, char** argv) {
     if (audio) SDL_ResumeAudioStreamDevice(audio);
 
     bool kb_up[2] = {}, kb_down[2] = {}, kb_left[2] = {}, kb_right[2] = {}, kb_fire[2] = {};
+    std::vector<bool> key_sent(SDL_SCANCODE_COUNT, false); // press forwarded to the Amiga keyboard
     // Rewind (both modes, like an emulator's rewind - the game itself is not changed):
     // every kRewindEvery frames the whole machine goes into a ring buffer; holding
     // Backspace / pad_rewind walks back through it, releasing plays on from there.
@@ -1351,8 +1352,8 @@ int main(int argc, char** argv) {
                                       pad(settings.pad_tactic)
                                 : std::string()));
         l.push_back("");
-        l.push_back(sb2::tr("In a match (original): any key pauses, then Esc ends the match.",
-                            "Im Match (Original): jede Taste pausiert, danach beendet Esc das Match."));
+        l.push_back(sb2::tr("In a match: P pauses, then Esc ends the match.",
+                            "Im Match: P pausiert, danach beendet Esc das Match."));
         l.push_back("");
         l.push_back(sb2::tr("F1          this overview", "F1          diese Uebersicht"));
         l.push_back(std::string(sb2::tr("F2          game speed 80-120 % (now ", "F2          Spieltempo 80-120 % (jetzt ")) +
@@ -1794,15 +1795,23 @@ int main(int argc, char** argv) {
                 }
                 // Joystick keys from settings.ini (defaults: player 1 arrows + right ctrl / space,
                 // player 2 WASD + left shift).
+                bool joystick_key = false;
                 for (int p = 0; p < 2; ++p) {
                     bool* const targets[kActions] = {&kb_up[p], &kb_down[p], &kb_left[p], &kb_right[p], &kb_fire[p]};
                     for (int a = 0; a < kActions; ++a)
                         for (SDL_Scancode k : settings.keys[p][a])
-                            if (k == sc) *targets[a] = down;
+                            if (k == sc) { *targets[a] = down; joystick_key = true; }
                 }
-                if (!ev.key.repeat) {
+                // The original pauses a match on any key. On a PC keyboard the joystick keys sit
+                // among the others, so in a match only P (pause) and Esc (quit when paused) reach
+                // the game, never a joystick key. Menus get every key (name entry). A release
+                // goes through only if its press did.
+                if (!ev.key.repeat && sc < SDL_SCANCODE_COUNT) {
                     int code = amiga_keycode(sc);
-                    if (code >= 0) m.input.keys.push_back(uint8_t(code | (down ? 0 : 0x80)));
+                    const bool match_key = !joystick_key && (code == 0x19 || code == 0x45); // P, Esc
+                    const bool send = down ? (match_key || !sb2::is_match_display(m)) : key_sent[sc];
+                    key_sent[sc] = down && send;
+                    if (code >= 0 && send) m.input.keys.push_back(uint8_t(code | (down ? 0 : 0x80)));
                 }
                 break;
             }

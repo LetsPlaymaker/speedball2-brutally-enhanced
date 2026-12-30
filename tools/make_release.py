@@ -77,7 +77,7 @@ def export():
     if git('status', '--porcelain', capture=True):
         full, short = version()
         msg = f'Speedball 2 - Brutally Enhanced {short}'
-        git('commit', '-q', '-m', msg)
+        git('commit', '-q', '-m', msg + '\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>')
     return git('rev-parse', '--short=7', 'HEAD', capture=True)
 
 

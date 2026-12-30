@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(speedball2_recomp VERSION 1.0.0 LANGUAGES CXX)
+project(speedball2_recomp VERSION 1.0.1 LANGUAGES CXX)
 if(WIN32)
   enable_language(RC)
 endif()
@@ -124,8 +124,13 @@ endif()
 find_package(SDL3 CONFIG)
 if(SDL3_FOUND)
   add_executable(speedball2 WIN32 src/frontend/main.cpp src/frontend/launcher_ui.cpp src/frontend/highlights.cpp src/frontend/report_screen.cpp src/frontend/armor.cpp src/frontend/diag.cpp)
+  # Shown in the launcher: "1.0" for x.y.0, "1.0.1" for a hotfix.
+  set(SB2_VERSION_SHORT "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
+  if(NOT PROJECT_VERSION_PATCH EQUAL 0)
+    set(SB2_VERSION_SHORT "${PROJECT_VERSION}")
+  endif()
   target_compile_definitions(speedball2 PRIVATE SB2_VERSION="${PROJECT_VERSION}" SB2_COMMIT="${SB2_COMMIT}"
-                             SB2_VERSION_SHORT="${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
+                             SB2_VERSION_SHORT="${SB2_VERSION_SHORT}")
   target_link_libraries(speedball2 PRIVATE sb2launcher sb2career SDL3::SDL3)
   sb2_version_resource(speedball2 speedball2 "Speedball 2 - Brutally Enhanced")
   # The Enhanced mode is always there; its career features (endless league, budget,
