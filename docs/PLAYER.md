@@ -162,6 +162,7 @@ bricht Esc (Gamepad: Back) es ab.
 | F9 | Klang: authentische Amiga-500-Filter, nur Grundfilter, ungefiltert |
 | F10 | Bild: Seitenverhältnis, ganzzahlig, gestreckt |
 | F11, Alt+Enter | Vollbild |
+| Esc im Hauptmenü (Gamepad: Zurück), Strg+Q (zweimal), Alt+F4 | Spiel beenden (zurück zu Windows; im Hauptmenü mit Ja/Nein-Abfrage) |
 
 Alle Einstellungen werden in `settings.ini` gespeichert.
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.2 – fixes from feedback
+
+- Goal sound: the air horn and the speech after a goal were lost with the goal replay switched on
+  (the game starts them together with its own action replay, and the slow motion of that replay
+  was silent); parts of them could come late, after the replay. Now they play at the goal, at
+  normal speed over the slow motion, exactly as in the original, and the live sound carries on
+  seamlessly afterwards. Both modes.
+- Quit to Windows from the game: in the main menu Esc (gamepad: Back) asks "Quit the game?
+  Yes / No" in the game's own fonts (default No; the game holds meanwhile). Anywhere: Ctrl+Q
+  twice, or Alt+F4 (which no longer also switches the picture mode). Listed in the F1 overview.
+
 ## 1.0.1 – hotfix
 
 - Keyboard: a match no longer pauses on every key. The keys that stand in for the joystick

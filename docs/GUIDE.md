@@ -145,6 +145,7 @@ quits it.
 | F9 | Sound: authentic Amiga 500 filters, basic filter only, unfiltered |
 | F10 | Picture: aspect ratio, whole multiples, stretched |
 | F11, Alt+Enter | Full screen |
+| Esc in the main menu (gamepad: Back), Ctrl+Q (twice), Alt+F4 | Quit to Windows (in the main menu with a yes/no question) |
 
 All settings are kept in `settings.ini`. Save states (F5/F8) leave league and cup progress on the
 save disk untouched.

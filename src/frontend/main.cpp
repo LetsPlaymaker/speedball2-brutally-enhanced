@@ -502,6 +502,19 @@ void scale2x(const uint32_t* src, int w, int h, int src_pitch, uint32_t* dst, in
     }
 }
 
+// The game's main menu (game select) waits for the joystick in main_menu's loop
+// 0x8938..0x8995 (calling rand, draw_menu_arrows, the fade): the pc is there, or the
+// loop is the return address on top of the stack, or behind an interrupt's SR.
+bool is_main_menu(const amiga::Machine& m) {
+    auto in_loop = [](uint32_t a) { a &= 0xffffff; return a >= 0x8938 && a < 0x8996; };
+    auto rd32 = [&](uint32_t a) {
+        a &= 0x7ffff;
+        return uint32_t(m.ram[a]) << 24 | uint32_t(m.ram[a + 1]) << 16 | uint32_t(m.ram[a + 2]) << 8 | m.ram[a + 3];
+    };
+    return !sb2::is_match_display(m) &&
+           (in_loop(m.cpu.pc) || in_loop(rd32(m.cpu.a[7])) || in_loop(rd32(m.cpu.a[7] + 2)));
+}
+
 // --- Menu help (both modes) ----------------------------------------------------
 // The original manager, transfer and gym screens wait for the joystick in one
 // routine (pc 0xaa00..0xab1f); the key under the cursor is current_keypad (0x3c80),
@@ -1125,6 +1138,13 @@ int main(int argc, char** argv) {
     int last_ball_y = 0x100;
     bool replay_single = false, replay_user_skip = false;
     bool slow_game_replay = false, slow_fire_free = false;
+    // The goal sounds (air horn, speech) start with the game's replay. Its slow motion runs
+    // only half the frames, so its sound is worked out beforehand at normal speed and played
+    // over the slow motion in real time; then the live sound goes on where it ends.
+    std::vector<int16_t> goal_frame_audio; // the sound of the frame where the game's replay began
+    std::deque<int16_t> slow_audio;
+    double slow_audio_per_frame = 0, slow_audio_due = 0;
+    int slow_feed_frames = 0;
     int slow_acc = 0;
     uint32_t slow_frames = 0;
     uint32_t replay_diverged = 0; // first frame where the replay left the original, 0 = in step
@@ -1376,6 +1396,8 @@ int main(int argc, char** argv) {
         l.push_back(sb2::tr("F7          scanlines   F9  sound filter   F10  picture scaling",
                             "F7          Scanlines   F9  Klangfilter   F10  Bildskalierung"));
         l.push_back(sb2::tr("F11, Alt+Enter   full screen", "F11, Alt+Enter   Vollbild"));
+        l.push_back(sb2::tr("Esc in the main menu, Ctrl+Q (twice), Alt+F4   quit to Windows",
+                            "Esc im Hauptmenue, Strg+Q (zweimal), Alt+F4   Spiel beenden"));
         l.push_back(sb2::tr("Shift+F12   save the last 8 s as GIF in the highlights folder",
                             "Shift+F12   letzte 8 s als GIF im Ordner highlights sichern"));
         l.push_back(sb2::tr("Replay      after a goal: 1.5x, then slow motion - fire skips (replay= in settings.ini)",
@@ -1443,7 +1465,7 @@ int main(int argc, char** argv) {
 
     // Automated tests: SB2_TEST_KEYS="<frame>:<key name>,..." injects key presses
     // (SDL key names, e.g. 300:F5); SB2_TEST_SHOT=<prefix> saves a BMP after each.
-    struct TestKey { uint32_t frame; SDL_Scancode sc; };
+    struct TestKey { uint32_t frame; SDL_Scancode sc; SDL_Keymod mod; }; // "Ctrl+Q", "Alt+F4": with that modifier
     std::vector<TestKey> test_keys;
     if (const char* tk = SDL_getenv("SB2_TEST_KEYS")) {
         std::string s = tk;
@@ -1454,14 +1476,33 @@ int main(int argc, char** argv) {
             const std::string item = s.substr(p, e - p);
             const size_t colon = item.find(':');
             if (colon != std::string::npos) {
-                SDL_Scancode sc = SDL_GetScancodeFromName(item.substr(colon + 1).c_str());
-                if (sc != SDL_SCANCODE_UNKNOWN) test_keys.push_back({uint32_t(std::atoi(item.c_str())), sc});
+                std::string name = item.substr(colon + 1);
+                SDL_Keymod kmod = SDL_KMOD_NONE;
+                if (name.rfind("Ctrl+", 0) == 0) { kmod = SDL_KMOD_LCTRL; name = name.substr(5); }
+                else if (name.rfind("Alt+", 0) == 0) { kmod = SDL_KMOD_LALT; name = name.substr(4); }
+                SDL_Scancode sc = SDL_GetScancodeFromName(name.c_str());
+                if (sc != SDL_SCANCODE_UNKNOWN) test_keys.push_back({uint32_t(std::atoi(item.c_str())), sc, kmod});
             }
             p = e + 1;
         }
     }
     const char* test_shot = SDL_getenv("SB2_TEST_SHOT");
+    std::ofstream test_pcm; // SB2_TEST_PCM=<file>: the sound output (also with --mute)
+    std::ofstream test_pcm_map;
+    if (const char* tp = SDL_getenv("SB2_TEST_PCM")) {
+        test_pcm.open(fs::u8path(tp), std::ios::binary);
+        test_pcm_map.open(fs::u8path(std::string(tp) + ".txt"));
+    }
     uint32_t shot_at = 0, test_tick = 0; // counts presented frames (m.frame jumps on state loads)
+    bool quit_asked = false;             // Ctrl+Q pressed once, waiting for the second
+    // Main menu: Esc / pad Back asks "quit the game? yes / no" (the game holds meanwhile).
+    bool quit_dialog = false, quit_yes = false;
+    int quit_stick = 0; // last stick side while the question shows (-1, 0, 1)
+    auto close_quit_dialog = [&](bool quit) {
+        if (quit) running = false;
+        quit_dialog = false;
+        swallow_fire = true; // the confirming press does not reach the menu
+    };
 
     // Skip intro (launcher option, both modes): the game runs unseen and silent with
     // two fire presses, the ones a player would give - on the title picture
@@ -1498,6 +1539,7 @@ int main(int argc, char** argv) {
             e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             e.key.scancode = k.sc;
             e.key.down = down;
+            e.key.mod = k.mod;
             SDL_PushEvent(&e);
             if (down) shot_at = test_tick + 5;
         }
@@ -1511,12 +1553,35 @@ int main(int argc, char** argv) {
             // Minimised: the game holds (like a paused emulator), no sound, no CPU load.
             case SDL_EVENT_WINDOW_MINIMIZED: minimized = true; if (audio) SDL_ClearAudioStream(audio); break;
             case SDL_EVENT_WINDOW_RESTORED: minimized = false; break;
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                if (quit_dialog && (ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)) {
+                    const int side = ev.gaxis.value < -16000 ? -1 : ev.gaxis.value > 16000 ? 1 : 0;
+                    if (side && side != quit_stick) quit_yes = !quit_yes;
+                    quit_stick = side;
+                }
+                break;
             case SDL_EVENT_GAMEPAD_ADDED:
             case SDL_EVENT_GAMEPAD_REMOVED: sb2::frontend_pad_event(ev); break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_BUTTON_UP: {
                 const bool down = ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
                 const uint8_t b = ev.gbutton.button;
+                if (quit_dialog) { // the quit question: d-pad chooses, fire confirms, Back = no
+                    if (!down) break;
+                    if (has_button(settings.pad_escape, b)) close_quit_dialog(false);
+                    else if (has_button(settings.pad_fire, b)) close_quit_dialog(quit_yes);
+                    else if (b == SDL_GAMEPAD_BUTTON_DPAD_LEFT || b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ||
+                             b == SDL_GAMEPAD_BUTTON_DPAD_UP || b == SDL_GAMEPAD_BUTTON_DPAD_DOWN)
+                        quit_yes = !quit_yes;
+                    break;
+                }
+                if (down && has_button(settings.pad_escape, b) && !info_page && is_main_menu(m)) {
+                    quit_dialog = true;
+                    quit_yes = false;
+                    quit_stick = 0;
+                    if (audio) SDL_ClearAudioStream(audio);
+                    break;
+                }
                 if (has_button(settings.pad_rewind, b)) {
                     rewind_pad = down;
                     break;
@@ -1575,6 +1640,42 @@ int main(int argc, char** argv) {
                 const bool down = ev.type == SDL_EVENT_KEY_DOWN;
                 const SDL_Scancode sc = ev.key.scancode;
                 const bool alt_enter = sc == SDL_SCANCODE_RETURN && (ev.key.mod & SDL_KMOD_ALT);
+                // Quit to Windows: Ctrl+Q twice (the second within 2 s), or Alt+F4. The save
+                // disk is written on the way out as when the window is closed.
+                if (down && !ev.key.repeat &&
+                    ((sc == SDL_SCANCODE_Q && (ev.key.mod & SDL_KMOD_CTRL)) ||
+                     (sc == SDL_SCANCODE_F4 && (ev.key.mod & SDL_KMOD_ALT)))) {
+                    if (sc == SDL_SCANCODE_F4 || (quit_asked && SDL_GetTicks() < osd_until)) running = false;
+                    else {
+                        quit_asked = true;
+                        show_osd(sb2::tr("Ctrl+Q again: quit to Windows", "Nochmal Strg+Q: zu Windows beenden"));
+                    }
+                    break;
+                }
+                if (down && sc != SDL_SCANCODE_LCTRL && sc != SDL_SCANCODE_RCTRL) quit_asked = false;
+                if (quit_dialog && down) {
+                    // Left/right (or up/down, also the joystick keys) choose, fire/Enter/Space
+                    // confirm, Esc or N = no, J/Y = yes. Releases go on as usual.
+                    bool fire = sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE;
+                    bool move = sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_UP ||
+                                sc == SDL_SCANCODE_DOWN;
+                    for (int p = 0; p < 2; ++p)
+                        for (int a = 0; a < kActions; ++a)
+                            for (SDL_Scancode k : settings.keys[p][a])
+                                if (k == sc) (a == kActions - 1 ? fire : move) = true;
+                    if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_N) close_quit_dialog(false);
+                    else if (sc == SDL_SCANCODE_J || sc == SDL_SCANCODE_Y) close_quit_dialog(true);
+                    else if (fire) close_quit_dialog(quit_yes);
+                    else if (move) quit_yes = !quit_yes;
+                    break;
+                }
+                if (down && !ev.key.repeat && sc == SDL_SCANCODE_ESCAPE && !info_page && is_main_menu(m)) {
+                    quit_dialog = true;
+                    quit_yes = false;
+                    quit_stick = 0;
+                    if (audio) SDL_ClearAudioStream(audio);
+                    break;
+                }
                 if (down && !ev.key.repeat && sc == SDL_SCANCODE_F1) {
                     if (help_open) info_page = 0;
                     else {
@@ -1844,7 +1945,7 @@ int main(int argc, char** argv) {
             acc = 0;
             continue;
         }
-        if (info_page || rewinding) pace_restart = true; // paused on purpose
+        if (info_page || rewinding || quit_dialog) pace_restart = true; // paused on purpose
         // How many Amiga frames are due this pass.
         int steps = 1;
         if (locked) steps = (presents++ % uint64_t(lock_div)) == 0 ? 1 : 0;
@@ -1876,6 +1977,7 @@ int main(int argc, char** argv) {
                 rate_f0 = scheduled;
             }
         }
+        if (quit_dialog) steps = 0; // the game holds while the quit question shows
         bool failed = false;
         bool wide_draw = false;
         const bool want_rewind = (rewind_key || rewind_pad) && settings.rewind > 0 && !info_page;
@@ -1939,6 +2041,7 @@ int main(int argc, char** argv) {
             if (!live_fire) slow_fire_free = true;
             else if (slow_fire_free) slow_game_replay = false;
             if (slow_game_replay) {
+                slow_feed_frames = steps; // the sound keeps real time
                 slow_acc += steps;
                 steps = slow_acc / 2;
                 slow_acc %= 2;
@@ -2030,8 +2133,37 @@ int main(int argc, char** argv) {
                 slow_fire_free = false;
                 slow_acc = 0;
                 slow_frames = 0;
-                m.audio_out.clear();
-                if (audio) SDL_ClearAudioStream(audio);
+                slow_audio.clear();
+                slow_audio_due = 0;
+                slow_feed_frames = 0;
+                if (slow_game_replay) {
+                    // Our pass ended on the goal (its sound, the horn's start, stays queued);
+                    // the game's replay plays on from there. Run it ahead at normal speed, no
+                    // input, for its sound, then go back.
+                    std::vector<int16_t> pass_audio = std::move(m.audio_out);
+                    const auto here = m.save_state(game_id);
+                    const auto held = m.input;
+                    for (int p = 0; p < 2; ++p)
+                        m.input.up[p] = m.input.down[p] = m.input.left[p] = m.input.right[p] = m.input.fire[p] = false;
+                    m.input.keys.clear();
+                    m.audio_out = goal_frame_audio;
+                    int ahead = 0;
+                    while (ahead < 1500) {
+                        rt.watch_hits = 0;
+                        if (!rt.run_frame()) break;
+                        ++ahead;
+                        if (rt.watch_hits & 1) break; // the match is drawn again
+                    }
+                    slow_audio.assign(m.audio_out.begin(), m.audio_out.end());
+                    slow_audio_per_frame = ahead ? double(m.audio_out.size()) / (ahead + 1) : 0;
+                    m.load_state(here, game_id);
+                    m.input = held;
+                    rt.watch_hits = 0;
+                    m.audio_out = std::move(pass_audio);
+                } else {
+                    m.audio_out.clear();
+                    if (audio) SDL_ClearAudioStream(audio);
+                }
                 if (settings.auto_clips) {
                     const std::string f = save_clip("goal_" + replay_team);
                     if (!f.empty()) show_osd(sb2::tr("Goal clip saved: ", "Tor-Clip gesichert: ") + f);
@@ -2071,6 +2203,7 @@ int main(int argc, char** argv) {
             sb2::g_diag.frame = m.frame;
             sb2::g_diag.pc = m.cpu.pc;
             if (crash_test && m.frame >= crash_test) *static_cast<volatile int*>(nullptr) = 0; // test the crash report
+            const size_t audio_mark = m.audio_out.size();
             if (!rt.run_frame()) { failed = true; break; }
             paint_teams();
             if (logged) logged->hash = ram_hash();
@@ -2121,6 +2254,7 @@ int main(int argc, char** argv) {
                                     (settings.replay == 1 && (t == 0 || match_report.two_players()));
                 if (game_replay_last + 100 < m.frame && wanted && !replay_phase) { // new replay (it draws every 2nd-4th frame)
                     replay_goal = replay_to_live = m.frame - 1;
+                    goal_frame_audio.assign(m.audio_out.begin() + std::ptrdiff_t(audio_mark), m.audio_out.end());
                     replay_floor = game_replay_last;
                     replay_at = m.frame;
                     replay_single = true;
@@ -2161,12 +2295,25 @@ int main(int argc, char** argv) {
             fatal("The game stopped: " + rt.error);
             break;
         }
+        if (!slow_game_replay) slow_audio.clear(); // ended (or fire): the live sound goes on
+        else if (!info_page && !rewinding && slow_feed_frames > 0 && !slow_audio.empty()) {
+            slow_audio_due += slow_feed_frames * slow_audio_per_frame;
+            const size_t n = std::min(size_t(slow_audio_due) & ~size_t(1), slow_audio.size());
+            m.audio_out.insert(m.audio_out.end(), slow_audio.begin(), slow_audio.begin() + std::ptrdiff_t(n));
+            slow_audio.erase(slow_audio.begin(), slow_audio.begin() + std::ptrdiff_t(n));
+            slow_audio_due -= double(n);
+        }
+        slow_feed_frames = 0;
+        if (test_pcm) { // tests: the sound as it goes out, raw s16 stereo, and a frame map beside it
+            test_pcm_map << test_pcm.tellp() / 4 << ' ' << m.frame << ' ' << replay_phase << ' ' << slow_game_replay << '\n';
+            test_pcm.write(reinterpret_cast<const char*>(m.audio_out.data()), std::streamsize(m.audio_out.size() * 2));
+        }
         if (audio && !m.audio_out.empty()) {
             // Keep latency bounded: drop audio if more than ~100 ms is queued.
             if (SDL_GetAudioStreamQueued(audio) < amiga::kAudioRate * 4 / 10)
                 SDL_PutAudioStreamData(audio, m.audio_out.data(), int(m.audio_out.size() * sizeof(int16_t)));
-            m.audio_out.clear();
         }
+        m.audio_out.clear(); // also without a sound device (--mute)
         if (m.frame % 250 == 0) store_save_disk(m);
         for (int k = 0; k < 2; ++k) {
             const uint32_t saves = k ? m.cup_saves : m.league_saves, loads = k ? m.cup_loads : m.league_loads;
@@ -2517,6 +2664,70 @@ int main(int argc, char** argv) {
                 first = false;
             }
             SDL_SetRenderLogicalPresentation(ren, logical_w, kViewH, kScaleModes[scale_mode]);
+        }
+        if (quit_dialog) {
+            // "Quit the game?" over the dimmed menu, in the game's fonts (taken from the menu).
+            const bool de = std::string(sb2::tr("en", "de")) == "de";
+            const bool padm = sb2::frontend_pad_active();
+            const std::string title = de ? "SPIEL VERLASSEN" : "QUIT THE GAME";
+            const std::string yes = de ? "JA" : "YES", no = de ? "NEIN" : "NO";
+            const std::string hint =
+                padm ? sb2::frontend_pad_label(settings.pad_fire) + (de ? " BESTAETIGT   " : " CONFIRMS   ") +
+                           sb2::frontend_pad_label(settings.pad_escape) + (de ? " ZURUECK" : " BACK")
+                     : std::string(de ? "FEUER BESTAETIGT   ESC ZURUECK" : "FIRE CONFIRMS   ESC BACK");
+            if (!report_tex) {
+                report_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, kViewW, kViewH);
+                if (report_tex) SDL_SetTextureScaleMode(report_tex, SDL_SCALEMODE_NEAREST);
+            }
+            if (report_tex && game_fonts.ok()) {
+                using F = sb2::GameFonts;
+                const uint32_t* src = m.framebuffer.data() + kViewY * amiga::kFbWidth + kViewX;
+                for (int y = 0; y < kViewH; ++y)
+                    for (int x = 0; x < kViewW; ++x)
+                        report_px[size_t(y * kViewW + x)] = (src[y * amiga::kFbWidth + x] >> 2) & 0x3f3f3fu;
+                const int bx = 24, by = 56, bw = kViewW - 48, bh = 92;
+                for (int y = by; y < by + bh; ++y)
+                    for (int x = bx; x < bx + bw; ++x) {
+                        const bool edge = y == by || y == by + bh - 1 || x == bx || x == bx + bw - 1;
+                        report_px[size_t(y * kViewW + x)] = edge ? 0x8890a8u : 0x080810u;
+                    }
+                auto center = [&](int y, const std::string& s, F::Font f) {
+                    game_fonts.draw(report_px.data(), kViewW, kViewW, kViewH, (kViewW - F::width(s, f)) / 2, y, s, f);
+                };
+                center(by + 12, title, F::kMenu);
+                // The choice: the chosen one orange between arrows like the menu's, the other white.
+                for (int i = 0; i < 2; ++i) {
+                    const std::string& w = i ? no : yes;
+                    const bool chosen = (i == 0) == quit_yes;
+                    const int cx = kViewW / 2 + (i ? 44 : -44), tw = F::width(w, F::kOrange), ty = by + 44;
+                    game_fonts.draw(report_px.data(), kViewW, kViewW, kViewH, cx - tw / 2, ty, w,
+                                    chosen ? F::kOrange : F::kWhite);
+                    if (!chosen) continue;
+                    for (int r = 0; r < 7; ++r) { // triangles pointing at the word, 7 lines high
+                        const int len = 4 - std::abs(r - 3);
+                        for (int k = 0; k < len; ++k) {
+                            report_px[size_t((ty + r) * kViewW + cx - tw / 2 - 9 + k)] = 0xe0a040u;
+                            report_px[size_t((ty + r) * kViewW + cx + tw / 2 + 8 - k)] = 0xe0a040u;
+                        }
+                    }
+                }
+                center(by + 72, hint, F::kGreen);
+                SDL_UpdateTexture(report_tex, nullptr, report_px.data(), kViewW * 4);
+                SDL_SetRenderLogicalPresentation(ren, kViewW, kViewH, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+                SDL_RenderTexture(ren, report_tex, nullptr, nullptr);
+                SDL_SetRenderLogicalPresentation(ren, logical_w, kViewH, kScaleModes[scale_mode]);
+            } else {
+                // No game fonts (yet): the plain overlay font.
+                SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(ren, 0, 0, 16, 220);
+                SDL_FRect box{40, 70, 240, 60};
+                SDL_RenderFillRect(ren, &box);
+                const std::string line = title + "?   " + (quit_yes ? "[" + yes + "]  " + no : yes + "  [" + no + "]");
+                SDL_SetRenderDrawColor(ren, 255, 225, 120, 255);
+                SDL_RenderDebugText(ren, 160 - float(line.size()) * 4, 86, line.c_str());
+                SDL_SetRenderDrawColor(ren, 230, 235, 255, 255);
+                SDL_RenderDebugText(ren, 160 - float(hint.size()) * 4, 108, hint.c_str());
+            }
         }
         if (test_shot && shot_at && test_tick == shot_at) {
             if (SDL_Surface* sf = SDL_RenderReadPixels(ren, nullptr)) {

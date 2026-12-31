@@ -33,7 +33,8 @@ FILES = ['.gitignore', 'CMakeLists.txt', 'build.cmd', 'README.md', 'LICENSE', 'N
          'THIRD-PARTY-NOTICES.md', 'CHANGELOG.md', 'docs/GUIDE.md', 'docs/PLAYER.md', 'docs/PLAN.md',
          'docs/disks-readme.txt']
 DIRS = ['config', 'src', 'tools']
-SKIP = re.compile(r'(__pycache__|\.pyc$)')
+# Tactics stays private until the user releases it: never exported, whatever the build flag.
+SKIP = re.compile(r'(__pycache__|\.pyc$|^src[\\/]tactics([\\/]|$))')
 
 
 def version():
